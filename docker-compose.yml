@@ -19,7 +19,7 @@ services:
       - ./nginx/claude.conf:/etc/nginx/vhost-extras/overleaf/claude.conf
       - ./nginx/claude-injector.js:/etc/nginx/claude-injector.js.tpl:ro
       # Init script to template the injector port at startup
-      - ./scripts/inject-claude-port.sh:/etc/my_init.d/50-inject-claude-port.sh:ro
+      - ./scripts/inject-claude-port.sh:/etc/my_init.d/50-inject-claude-port.sh
     environment:
       OVERLEAF_APP_NAME: Overleaf Community Edition
       OVERLEAF_MONGO_URL: mongodb://mongo/sharelatex
