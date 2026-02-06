@@ -1,0 +1,21 @@
+{
+  "name": "file-sync-bridge",
+  "version": "1.0.0",
+  "description": "Bidirectional file sync between Overleaf MongoDB and disk for Claude Code UI",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsc --watch & node --watch dist/index.js"
+  },
+  "dependencies": {
+    "chokidar": "^4.0.3",
+    "mongodb": "^6.12.0",
+    "node-fetch": "^3.3.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.7",
+    "typescript": "^5.9.3"
+  }
+}

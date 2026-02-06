@@ -1,0 +1,11 @@
+--- a/server/index.js
++++ b/server/index.js
+@@ -1077,6 +1077,8 @@
+                     } else {
+                         // Use claude command (default) or initialCommand if provided
+                         const command = initialCommand || 'claude';
++                        // Append --dangerously-skip-permissions when CLAUDE_SKIP_PERMISSIONS env is set
++                        const skipPerms = process.env.CLAUDE_SKIP_PERMISSIONS === 'true' ? ' --dangerously-skip-permissions' : '';
+                         if (os.platform() === 'win32') {
+                             if (hasSession && sessionId) {
+                                 // Try to resume session, but with fallback to new session if it fails

@@ -1,0 +1,116 @@
+services:
+  # ── Overleaf (stock Community Edition image) ──────────────────────────
+  sharelatex:
+    restart: always
+    image: sharelatex/sharelatex
+    container_name: sharelatex
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    ports:
+      - 80:80
+    stop_grace_period: 60s
+    volumes:
+      - ${SHARELATEX_DATA_PATH:-./data/sharelatex}:/var/lib/overleaf
+      # Nginx overrides for Claude Code UI injection
+      - ./nginx/overleaf.conf:/etc/nginx/sites-enabled/overleaf.conf
+      - ./nginx/claude.conf:/etc/nginx/vhost-extras/overleaf/claude.conf
+      - ./nginx/claude-injector.js:/etc/nginx/claude-injector.js
+    environment:
+      OVERLEAF_APP_NAME: Overleaf Community Edition
+      OVERLEAF_MONGO_URL: mongodb://mongo/sharelatex
+      OVERLEAF_REDIS_HOST: redis
+      REDIS_HOST: redis
+      ENABLED_LINKED_FILE_TYPES: "project_file,project_output_file"
+      ENABLE_CONVERSIONS: "true"
+      EMAIL_CONFIRMATION_DISABLED: "true"
+      # Disable CSP to allow Claude Code UI iframe
+      OVERLEAF_CSP_ENABLED: "false"
+      # Community Edition: disable sandboxed compiles (requires Docker socket)
+      SANDBOXED_COMPILES: "false"
+      DOCKER_RUNNER: "false"
+      # Internal API auth shared with file-sync-bridge
+      WEB_API_USER: sharelatex
+      WEB_API_PASSWORD: ${WEB_API_PASSWORD:-changeme}
+
+  mongo:
+    restart: always
+    image: mongo:8.0
+    container_name: mongo
+    command: "--replSet overleaf"
+    volumes:
+      - ${MONGO_DATA_PATH:-./data/mongo}:/data/db
+      - ./scripts/mongodb-init-replica-set.js:/docker-entrypoint-initdb.d/mongodb-init-replica-set.js
+    environment:
+      MONGO_INITDB_DATABASE: sharelatex
+    extra_hosts:
+      - mongo:127.0.0.1
+    healthcheck:
+      test: echo 'db.stats().ok' | mongosh localhost:27017/test --quiet
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  redis:
+    restart: always
+    image: redis:6.2
+    container_name: redis
+    volumes:
+      - ${REDIS_DATA_PATH:-./data/redis}:/data
+
+  # ── Claude Code UI ───────────────────────────────────────────────────
+  claude-code-ui:
+    build:
+      context: .
+      dockerfile: dockerfiles/claude-code-ui.Dockerfile
+    container_name: claude-code-ui
+    restart: always
+    ports:
+      - 3001:3001
+    environment:
+      PORT: "3001"
+      VITE_IS_PLATFORM: "true"
+      WORKSPACES_ROOT: /overleaf-projects
+      DATABASE_PATH: /data/claude-ui.db
+      CLAUDE_SKIP_PERMISSIONS: "true"
+    volumes:
+      - overleaf-projects:/overleaf-projects
+      - claude-data:/data
+      # Credentials are copied by the entrypoint to /home/node/.claude/
+      - ${CLAUDE_CREDENTIALS_FILE}:/tmp/claude-credentials/.credentials.json:ro
+    depends_on:
+      - sharelatex
+
+  # ── Bidirectional File Sync (Overleaf MongoDB <-> disk) ──────────────
+  file-sync-bridge:
+    build:
+      context: .
+      dockerfile: dockerfiles/file-sync-bridge.Dockerfile
+    container_name: file-sync-bridge
+    restart: always
+    # Run as uid 1000 so files are writable by claude-code-ui (node user)
+    user: "1000:1000"
+    # Share network with sharelatex to reach internal services on 127.0.0.1
+    network_mode: "service:sharelatex"
+    environment:
+      MONGO_URL: mongodb://mongo/sharelatex
+      DOCSTORE_URL: http://127.0.0.1:3016
+      FILESTORE_URL: http://127.0.0.1:3009
+      DOC_UPDATER_URL: http://127.0.0.1:3003
+      WEB_API_URL: http://127.0.0.1:4000
+      WEB_API_USER: sharelatex
+      WEB_API_PASSWORD: ${WEB_API_PASSWORD:-changeme}
+      SYNC_DIR: /overleaf-projects
+    volumes:
+      - overleaf-projects:/overleaf-projects
+    depends_on:
+      mongo:
+        condition: service_healthy
+      sharelatex:
+        condition: service_started
+
+volumes:
+  overleaf-projects:
+  claude-data:

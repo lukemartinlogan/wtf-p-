@@ -1,0 +1,15 @@
+--- a/server/claude-sdk.js
++++ b/server/claude-sdk.js
+@@ -166,6 +166,12 @@
+   const settings = toolsSettings || {
+     allowedTools: [],
+     disallowedTools: [],
+     skipPermissions: false
+   };
+
++  // Force bypass permissions in container mode (env var override)
++  if (process.env.CLAUDE_SKIP_PERMISSIONS === 'true') {
++    settings.skipPermissions = true;
++  }
++
+   // Handle tool permissions
