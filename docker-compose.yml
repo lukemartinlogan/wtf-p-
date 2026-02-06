@@ -10,14 +10,20 @@ services:
       redis:
         condition: service_started
     ports:
-      - 80:80
+      - ${OVERLEAF_PORT:-80}:80
     stop_grace_period: 60s
+    # Replace port placeholder in injector script before starting
+    command: >-
+      bash -c "
+        sed 's/:3001/:${CLAUDE_UI_PORT:-3001}/g' /etc/nginx/claude-injector.js.tpl > /etc/nginx/claude-injector.js &&
+        exec /sbin/my_init
+      "
     volumes:
       - ${SHARELATEX_DATA_PATH:-./data/sharelatex}:/var/lib/overleaf
       # Nginx overrides for Claude Code UI injection
       - ./nginx/overleaf.conf:/etc/nginx/sites-enabled/overleaf.conf
       - ./nginx/claude.conf:/etc/nginx/vhost-extras/overleaf/claude.conf
-      - ./nginx/claude-injector.js:/etc/nginx/claude-injector.js
+      - ./nginx/claude-injector.js:/etc/nginx/claude-injector.js.tpl:ro
     environment:
       OVERLEAF_APP_NAME: Overleaf Community Edition
       OVERLEAF_MONGO_URL: mongodb://mongo/sharelatex
@@ -68,7 +74,7 @@ services:
     container_name: claude-code-ui
     restart: always
     ports:
-      - 3001:3001
+      - ${CLAUDE_UI_PORT:-3001}:3001
     environment:
       PORT: "3001"
       VITE_IS_PLATFORM: "true"

@@ -85,6 +85,13 @@ On Windows, use the full path:
 CLAUDE_CREDENTIALS_FILE=C:\Users\youruser\.claude\.credentials.json
 ```
 
+If ports 80 or 3001 are already in use, set alternative ports:
+
+```env
+OVERLEAF_PORT=8081
+CLAUDE_UI_PORT=3005
+```
+
 ### 4. Start everything
 
 ```bash
@@ -103,8 +110,9 @@ Follow the password reset link in the output to set your password.
 
 ### 6. Open Overleaf
 
-Navigate to `http://localhost`. Create or open a project — the Claude Code
-panel appears at the bottom of the editor.
+Navigate to `http://localhost` (or `http://localhost:OVERLEAF_PORT` if you
+changed it). Create or open a project — the Claude Code panel appears at the
+bottom of the editor.
 
 ## How it works
 
