@@ -14,29 +14,18 @@ WORKDIR /app
 COPY claudecodeui/package*.json ./
 RUN npm ci
 
-# Copy application source from submodule
+# Copy application source from fork (includes native skip-permissions support)
 COPY claudecodeui/ .
-
-# Apply container-mode patches (bypass permissions via env var)
-COPY patches/apply-skip-permissions.sh /tmp/
-RUN sed -i 's/\r$//' /tmp/apply-skip-permissions.sh && \
-    bash /tmp/apply-skip-permissions.sh && \
-    rm /tmp/apply-skip-permissions.sh
 
 # Build frontend
 RUN npm run build
 
-# Pre-accept bypass permissions for 'node' user (uid 1000)
-# Claude CLI refuses --dangerously-skip-permissions as root
-RUN echo '{"bypassPermissionsModeAccepted":true}' > /home/node/.claude.json && \
-    mkdir -p /home/node/.claude && \
-    chown -R node:node /home/node/.claude /home/node/.claude.json
-
 # Create writable directories for volumes
-RUN mkdir -p /overleaf-projects /data && chown node:node /overleaf-projects /data
+# /data/users/{userId}/ holds per-user HOME dirs (created at runtime by entrypoint + server)
+RUN mkdir -p /overleaf-projects /data/users && chown -R node:node /overleaf-projects /data
 RUN chown -R node:node /app
 
-# Entrypoint: copy credentials from bind mount, drop to node user
+# Entrypoint: create user data dirs, drop to node user
 COPY dockerfiles/docker-entrypoint.sh /usr/local/bin/
 RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh && \
     chmod +x /usr/local/bin/docker-entrypoint.sh

@@ -3,4 +3,4 @@
 	url = https://github.com/overleaf/toolkit.git
 [submodule "claudecodeui"]
 	path = claudecodeui
-	url = https://github.com/siteboon/claudecodeui.git
+	url = https://github.com/JaimeCernuda/claudecodeui.git

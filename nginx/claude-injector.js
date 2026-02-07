@@ -9,6 +9,16 @@
   if (!match) return;
 
   const projectId = match[1];
+
+  // Extract Overleaf user identity from page metadata
+  var userMeta = document.querySelector('meta[name="ol-user_id"]');
+  var userId = userMeta ? userMeta.getAttribute("content") : null;
+  // Fallback: try alternative meta name used in some Overleaf versions
+  if (!userId) {
+    var altMeta = document.querySelector('meta[name="ol-userId"]');
+    userId = altMeta ? altMeta.getAttribute("content") : "default";
+  }
+
   const STORAGE_KEY = "claude-panel-state";
   const DEFAULT_HEIGHT = 250;
   const MIN_HEIGHT = 100;
@@ -117,7 +127,9 @@
       "//" +
       window.location.hostname +
       ":3001/?project=" +
-      projectId;
+      projectId +
+      "&user=" +
+      encodeURIComponent(userId);
     iframe.style.cssText =
       "width:100%; flex:1; border:none; background:#1e1e1e;" +
       (state.collapsed ? "display:none;" : "");

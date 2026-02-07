@@ -82,8 +82,6 @@ services:
     volumes:
       - overleaf-projects:/overleaf-projects
       - claude-data:/data
-      # Credentials are copied by the entrypoint to /home/node/.claude/
-      - ${CLAUDE_CREDENTIALS_FILE}:/tmp/claude-credentials/.credentials.json:ro
     depends_on:
       - sharelatex
 

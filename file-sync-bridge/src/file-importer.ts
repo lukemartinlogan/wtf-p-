@@ -191,13 +191,14 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
     persistent: true,
     // Ignore hidden files and common non-essential patterns
     ignored: [
-      /(^|[/\\])\../, // dotfiles
+      /(^|[/\\])\../, // dotfiles (covers .git)
       /node_modules/,
       /\.aux$/,
       /\.log$/,
       /\.synctex\.gz$/,
       /\.fls$/,
       /\.fdb_latexmk$/,
+      /\.overleaf-id$/, // Overleaf project ID metadata
     ],
     awaitWriteFinish: {
       stabilityThreshold: 300,

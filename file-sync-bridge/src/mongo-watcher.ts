@@ -13,7 +13,9 @@ import {
 } from "./path-resolver.js";
 import { exportProjectToDisk, fetchDocContent, writeDocToDisk } from "./file-exporter.js";
 import { markExporting, unmarkExporting } from "./file-importer.js";
+import * as fs from "node:fs";
 import * as path from "node:path";
+import { execSync } from "node:child_process";
 
 /** Tracks active sync operations to prevent re-entrance */
 const activeSyncs = new Set<string>();
@@ -72,6 +74,63 @@ async function doExport(project: Document, syncDir: string): Promise<void> {
     `[sync] Exporting project "${project.name}" (${projectId}): ${docs.length} docs, ${files.length} files`
   );
 
+  // Ensure project directory exists before git init / .overleaf-id
+  await fs.promises.mkdir(basePath, { recursive: true });
+
+  // Write .overleaf-id so the UI can map Overleaf project URLs to disk paths
+  const overleafIdPath = path.join(basePath, ".overleaf-id");
+  await fs.promises.writeFile(overleafIdPath, projectId, "utf-8");
+
+  // Initialize a git repo if one doesn't exist yet
+  const gitDir = path.join(basePath, ".git");
+  if (!fs.existsSync(gitDir)) {
+    try {
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Overleaf",
+        GIT_AUTHOR_EMAIL: "overleaf@localhost",
+        GIT_COMMITTER_NAME: "Overleaf",
+        GIT_COMMITTER_EMAIL: "overleaf@localhost",
+      };
+      const execOpts = { cwd: basePath, stdio: "pipe" as const, env: gitEnv };
+
+      execSync("git init", execOpts);
+
+      // Write .gitignore with LaTeX build artifacts and Overleaf metadata
+      const gitignore = [
+        "# LaTeX build artifacts",
+        "*.aux",
+        "*.log",
+        "*.out",
+        "*.toc",
+        "*.lof",
+        "*.lot",
+        "*.bbl",
+        "*.blg",
+        "*.fls",
+        "*.fdb_latexmk",
+        "*.synctex.gz",
+        "*.synctex(busy)",
+        "*.nav",
+        "*.snm",
+        "*.vrb",
+        "",
+        "# Overleaf metadata",
+        ".overleaf-id",
+        "",
+      ].join("\n");
+      await fs.promises.writeFile(
+        path.join(basePath, ".gitignore"),
+        gitignore,
+        "utf-8"
+      );
+
+      console.log(`[sync] Initialized git repo for "${project.name}"`);
+    } catch (err) {
+      console.warn(`[sync] Failed to initialize git repo for "${project.name}":`, err);
+    }
+  }
+
   // Mark all paths as exporting so the file watcher ignores them
   const allPaths = [
     ...docs.map((d) => path.join(basePath, d.path)),
@@ -81,6 +140,28 @@ async function doExport(project: Document, syncDir: string): Promise<void> {
 
   try {
     await exportProjectToDisk(projectId, basePath, docs, files);
+
+    // Create initial commit if this is a fresh repo (no commits yet)
+    try {
+      execSync("git rev-parse HEAD", { cwd: basePath, stdio: "pipe" });
+    } catch {
+      // No commits yet — create the initial one
+      try {
+        const gitEnv = {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Overleaf",
+          GIT_AUTHOR_EMAIL: "overleaf@localhost",
+          GIT_COMMITTER_NAME: "Overleaf",
+          GIT_COMMITTER_EMAIL: "overleaf@localhost",
+        };
+        const execOpts = { cwd: basePath, stdio: "pipe" as const, env: gitEnv };
+        execSync("git add -A", execOpts);
+        execSync('git commit -m "Initial import from Overleaf"', execOpts);
+        console.log(`[sync] Created initial git commit for "${project.name}"`);
+      } catch (err) {
+        console.warn(`[sync] Failed to create initial commit for "${project.name}":`, err);
+      }
+    }
   } finally {
     // Unmark after a short delay to let filesystem events settle
     setTimeout(() => {
