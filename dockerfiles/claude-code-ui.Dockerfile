@@ -5,8 +5,9 @@ RUN apt-get update && apt-get install -y \
     python3 make g++ git gosu curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Claude Code CLI via native installer (supports auto-updates)
-RUN curl -fsSL https://claude.ai/install.sh | bash
+# Install Claude Code CLI via native installer and symlink to system PATH
+RUN curl -fsSL https://claude.ai/install.sh | bash \
+    && ln -s /root/.local/bin/claude /usr/local/bin/claude
 
 WORKDIR /app
 
