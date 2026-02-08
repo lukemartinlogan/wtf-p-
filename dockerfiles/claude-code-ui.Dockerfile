@@ -22,7 +22,9 @@ RUN npm ci
 COPY claudecodeui/ .
 
 # Build frontend with platform mode (bypasses Claude Code UI's own auth)
+# VITE_BASE_PATH sets the base URL for all assets/API/WS paths (reverse proxy prefix)
 ENV VITE_IS_PLATFORM=true
+ENV VITE_BASE_PATH=/claude-ui/
 RUN npm run build
 
 # Create writable directories for volumes and fix ownership

@@ -121,12 +121,10 @@
     // Iframe
     const iframe = document.createElement("iframe");
     iframe.id = "claude-iframe";
-    // Load Claude Code UI directly on port 3001 (avoids proxy path rewriting issues)
+    // Load Claude Code UI via same-origin reverse proxy (works through Cloudflare tunnels)
     iframe.src =
-      window.location.protocol +
-      "//" +
-      window.location.hostname +
-      ":3001/?project=" +
+      window.location.origin +
+      "/claude-ui/?project=" +
       projectId +
       "&user=" +
       encodeURIComponent(userId);
