@@ -10,6 +10,7 @@ import * as path from "node:path";
 import chokidar, { type FSWatcher } from "chokidar";
 import type { Db, ObjectId } from "mongodb";
 import { findEntryByPath, type FolderEntry } from "./path-resolver.js";
+import { fetchDocContent } from "./file-exporter.js";
 
 const DOCSTORE_URL = process.env.DOCSTORE_URL || "http://sharelatex:3016";
 const DOC_UPDATER_URL = process.env.DOC_UPDATER_URL || "http://127.0.0.1:3003";
@@ -241,6 +242,15 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
 
       if (entry.type === "doc") {
         const content = await fs.promises.readFile(filePath, "utf-8");
+
+        // Compare with Overleaf's current content to avoid sync loops
+        try {
+          const overleafContent = await fetchDocContent(projectId, entry.id);
+          if (overleafContent === content) return;
+        } catch {
+          // If we can't fetch for comparison, proceed with the push
+        }
+
         await pushDocUpdate(projectId, entry.id, content);
         console.log(`[import] Updated doc: ${projectName}/${relativePath}`);
       } else {

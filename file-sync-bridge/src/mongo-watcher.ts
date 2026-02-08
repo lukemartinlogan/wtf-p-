@@ -173,10 +173,11 @@ async function doExport(project: Document, syncDir: string): Promise<void> {
       }
     }
   } finally {
-    // Unmark after a short delay to let filesystem events settle
+    // Unmark after a delay longer than chokidar's stabilityThreshold (300ms)
+    // + debounce (500ms) + safety margin to prevent feedback loops
     setTimeout(() => {
       allPaths.forEach(unmarkExporting);
-    }, 1000);
+    }, 2000);
   }
 }
 
@@ -382,13 +383,15 @@ function handleDocChange(
           const basePath = path.join(syncDir, projectName);
           const filePath = path.join(basePath, entry.path);
 
+          const content = await fetchDocContent(projectId, docId);
           markExporting(filePath);
           try {
-            const content = await fetchDocContent(projectId, docId);
-            await writeDocToDisk(basePath, entry, content);
-            console.log(`[watch:doc] Updated ${projectName}/${entry.path}`);
+            const written = await writeDocToDisk(basePath, entry, content);
+            if (written) {
+              console.log(`[watch:doc] Updated ${projectName}/${entry.path}`);
+            }
           } finally {
-            setTimeout(() => unmarkExporting(filePath), 500);
+            setTimeout(() => unmarkExporting(filePath), 1000);
           }
         } catch (err) {
           console.error(`[watch:doc] Error syncing doc ${docId}:`, err);

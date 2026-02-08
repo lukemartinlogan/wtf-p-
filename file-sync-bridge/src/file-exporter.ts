@@ -75,19 +75,28 @@ export async function fetchFileContent(
 
 /**
  * Write a text document to disk, creating parent directories as needed.
+ * Skips the write if the file already has identical content (prevents sync loops).
  *
- * @param basePath - The project directory on disk
- * @param doc - The resolved document entry
- * @param content - The text content to write
+ * @returns true if file was written, false if skipped (content unchanged)
  */
 export async function writeDocToDisk(
   basePath: string,
   doc: ResolvedDoc,
   content: string
-): Promise<void> {
+): Promise<boolean> {
   const filePath = path.join(basePath, doc.path);
   await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+
+  // Compare with existing content to avoid triggering chokidar needlessly
+  try {
+    const existing = await fs.promises.readFile(filePath, "utf-8");
+    if (existing === content) return false;
+  } catch {
+    // File doesn't exist yet — proceed with write
+  }
+
   await fs.promises.writeFile(filePath, content, "utf-8");
+  return true;
 }
 
 /**
