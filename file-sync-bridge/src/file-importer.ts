@@ -3,27 +3,18 @@
  *
  * Uses chokidar to watch the sync directory. On file change/add, pushes the
  * update via Overleaf's doc-updater (OT pipeline) for live editor refresh.
- * New files are created via the TPDS private API.
+ * New files are created via direct MongoDB + docstore insertion.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import chokidar, { type FSWatcher } from "chokidar";
-import type { Db } from "mongodb";
+import { ObjectId, type Db } from "mongodb";
 import { findEntryByPath, type FolderEntry } from "./path-resolver.js";
 import { fetchDocContent } from "./file-exporter.js";
 
 const DOC_UPDATER_URL = process.env.DOC_UPDATER_URL || "http://127.0.0.1:3003";
-const WEB_API_URL = process.env.WEB_API_URL || "http://sharelatex:4000";
-const WEB_API_USER = process.env.WEB_API_USER || "sharelatex";
-const WEB_API_PASSWORD = process.env.WEB_API_PASSWORD || "";
-
-function basicAuthHeader(): string {
-  const encoded = Buffer.from(`${WEB_API_USER}:${WEB_API_PASSWORD}`).toString(
-    "base64"
-  );
-  return `Basic ${encoded}`;
-}
+const DOCSTORE_URL = process.env.DOCSTORE_URL || "http://127.0.0.1:3016";
 
 /** Tracks which files the exporter is currently writing — skip these in the watcher */
 const exportingPaths = new Set<string>();
@@ -100,45 +91,136 @@ async function pushDocUpdate(
   }
 }
 
+/** Text file extensions that should be created as docs in Overleaf's docstore */
+const TEXT_EXTENSIONS = new Set([
+  ".tex", ".bib", ".bbl", ".cls", ".sty", ".txt", ".md", ".csv",
+  ".tikz", ".pgf", ".bst", ".ist", ".def", ".cfg", ".ltx", ".dtx",
+  ".ins", ".lco", ".bbx", ".cbx", ".dbx",
+]);
+
 /**
- * Create a new file in Overleaf via the TPDS (Third-Party Data Store) API.
+ * Find or create the parent folder for a nested path in the MongoDB project tree.
  *
- * The TPDS endpoint accepts basic auth and handles both file creation and
- * updates. It creates parent folders as needed via EditorController.mkdirp()
- * and broadcasts real-time events to connected editors.
+ * For a path like "chapters/intro.tex", ensures the "chapters" folder exists
+ * in rootFolder[0].folders and returns the MongoDB path to the folder's docs array.
  *
+ * @returns The MongoDB array path for $push and the folder's ObjectId
+ */
+async function ensureParentFolder(
+  db: Db,
+  projectId: string,
+  relativePath: string
+): Promise<{ arrayPath: string; folderId: ObjectId }> {
+  const parts = relativePath.split("/");
+  if (parts.length === 1) {
+    // File is in root folder
+    const project = await db.collection("projects").findOne(
+      { _id: new ObjectId(projectId) },
+      { projection: { "rootFolder.0._id": 1 } }
+    );
+    return {
+      arrayPath: "rootFolder.0.docs",
+      folderId: project!.rootFolder[0]._id,
+    };
+  }
+
+  // Navigate/create folder hierarchy
+  let currentPath = "rootFolder.0";
+  let currentFolderId: ObjectId | null = null;
+
+  // Get fresh project state
+  const project = await db.collection("projects").findOne(
+    { _id: new ObjectId(projectId) }
+  );
+  if (!project) throw new Error(`Project ${projectId} not found`);
+
+  let currentFolder = project.rootFolder[0] as FolderEntry;
+
+  // Walk each folder segment (all but the last part which is the filename)
+  for (let i = 0; i < parts.length - 1; i++) {
+    const folderName = parts[i];
+    const existingIdx = (currentFolder.folders ?? []).findIndex(
+      (f: FolderEntry) => f.name === folderName
+    );
+
+    if (existingIdx >= 0) {
+      currentPath = `${currentPath}.folders.${existingIdx}`;
+      currentFolder = currentFolder.folders[existingIdx];
+      currentFolderId = currentFolder._id as unknown as ObjectId;
+    } else {
+      // Create the folder
+      const newFolderId = new ObjectId();
+      const newFolder = {
+        _id: newFolderId,
+        name: folderName,
+        docs: [],
+        folders: [],
+        fileRefs: [],
+      };
+      await db.collection("projects").updateOne(
+        { _id: new ObjectId(projectId) },
+        { $push: { [`${currentPath}.folders`]: newFolder } as any }
+      );
+      // Update path for next iteration
+      const newIdx = (currentFolder.folders ?? []).length;
+      currentPath = `${currentPath}.folders.${newIdx}`;
+      currentFolder = newFolder as unknown as FolderEntry;
+      currentFolderId = newFolderId;
+    }
+  }
+
+  return {
+    arrayPath: `${currentPath}.docs`,
+    folderId: currentFolderId ?? project.rootFolder[0]._id,
+  };
+}
+
+/**
+ * Create a new text document in Overleaf via direct MongoDB + docstore.
+ *
+ * 1. Generates a new ObjectId for the document
+ * 2. Creates the doc content in docstore (port 3016) with initial lines
+ * 3. Registers the doc in the MongoDB project's folder tree
+ *
+ * Connected editors will see the new file after refreshing the file tree.
+ *
+ * @param db - MongoDB database connection
  * @param projectId - The Overleaf project ID
  * @param relativePath - The file path relative to the project root
  * @param filePath - The absolute disk path of the file
  */
-async function createFileInOverleaf(
+async function createDocInOverleaf(
+  db: Db,
   projectId: string,
   relativePath: string,
   filePath: string
 ): Promise<void> {
-  const fileContent = await fs.promises.readFile(filePath);
-  const encodedPath = relativePath
-    .split("/")
-    .map(encodeURIComponent)
-    .join("/");
+  const content = await fs.promises.readFile(filePath, "utf-8");
+  const lines = content.split("\n");
+  const docId = new ObjectId();
+  const fileName = path.basename(relativePath);
 
-  const url = `${WEB_API_URL}/project/${projectId}/contents/${encodedPath}`;
-
-  const res = await fetch(url, {
+  // 1. Create doc content in docstore
+  const docstoreUrl = `${DOCSTORE_URL}/project/${projectId}/doc/${docId.toString()}`;
+  const res = await fetch(docstoreUrl, {
     method: "POST",
-    headers: {
-      Authorization: basicAuthHeader(),
-      "Content-Type": "application/octet-stream",
-    },
-    body: fileContent,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ lines, version: 0, ranges: {} }),
   });
 
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     throw new Error(
-      `Failed to create file ${relativePath} in Overleaf: ${res.status} ${res.statusText} ${body}`
+      `Failed to create doc in docstore for ${relativePath}: ${res.status} ${res.statusText} ${body}`
     );
   }
+
+  // 2. Find/create parent folder and register doc in MongoDB
+  const { arrayPath } = await ensureParentFolder(db, projectId, relativePath);
+  await db.collection("projects").updateOne(
+    { _id: new ObjectId(projectId) },
+    { $push: { [arrayPath]: { _id: docId, name: fileName } } as any }
+  );
 }
 
 /**
@@ -258,8 +340,15 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
       const existing = findEntryByPath(rootFolder, relativePath);
       if (existing) return;
 
-      await createFileInOverleaf(projectId, relativePath, filePath);
-      console.log(`[import] Created file: ${projectName}/${relativePath}`);
+      const ext = path.extname(relativePath).toLowerCase();
+      if (TEXT_EXTENSIONS.has(ext)) {
+        await createDocInOverleaf(db, projectId, relativePath, filePath);
+        console.log(`[import] Created doc: ${projectName}/${relativePath}`);
+      } else {
+        console.log(
+          `[import] Binary file added: ${projectName}/${relativePath} (skipping — use Overleaf UI for binary uploads)`
+        );
+      }
     } catch (err) {
       console.error(
         `[import] Error creating ${projectName}/${relativePath}:`,
