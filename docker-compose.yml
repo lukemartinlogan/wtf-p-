@@ -101,7 +101,7 @@ services:
       DOCSTORE_URL: http://127.0.0.1:3016
       FILESTORE_URL: http://127.0.0.1:3009
       DOC_UPDATER_URL: http://127.0.0.1:3003
-      WEB_API_URL: http://127.0.0.1:4000
+      WEB_API_URL: http://127.0.0.1:3000
       WEB_API_USER: sharelatex
       WEB_API_PASSWORD: ${WEB_API_PASSWORD:-changeme}
       SYNC_DIR: /overleaf-projects

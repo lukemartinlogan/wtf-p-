@@ -3,69 +3,21 @@
  *
  * Uses chokidar to watch the sync directory. On file change/add, pushes the
  * update via Overleaf's doc-updater (OT pipeline) for live editor refresh.
- * New files are created via direct MongoDB + docstore insertion.
+ * New files are created via Overleaf's TPDS (Third Party Data Store) API,
+ * which handles docstore, MongoDB, folder creation, and editor notifications.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import chokidar, { type FSWatcher } from "chokidar";
-import { ObjectId, type Db } from "mongodb";
-import { Redis } from "ioredis";
+import type { Db } from "mongodb";
 import { findEntryByPath, type FolderEntry } from "./path-resolver.js";
 import { fetchDocContent } from "./file-exporter.js";
 
 const DOC_UPDATER_URL = process.env.DOC_UPDATER_URL || "http://127.0.0.1:3003";
-const DOCSTORE_URL = process.env.DOCSTORE_URL || "http://127.0.0.1:3016";
-const REDIS_HOST = process.env.REDIS_HOST || "redis";
-const REDIS_PORT = parseInt(process.env.REDIS_PORT || "6379", 10);
-
-/** Lazy-initialized Redis client for publishing editor notifications */
-let redisClient: Redis | null = null;
-
-function getRedis(): Redis {
-  if (!redisClient) {
-    redisClient = new Redis({ host: REDIS_HOST, port: REDIS_PORT, lazyConnect: true });
-    redisClient.on("error", (err: Error) => console.warn("[import] Redis error:", err.message));
-  }
-  return redisClient;
-}
-
-/**
- * Notify Overleaf editors that a new doc was added to the project.
- *
- * Publishes to the `editor-events` Redis channel using the same message
- * format as Overleaf's EditorRealTimeController.emitToRoom().
- * The real-time service subscribes to this channel and broadcasts to
- * all Socket.io clients in the project room.
- */
-async function notifyEditorNewDoc(
-  projectId: string,
-  parentFolderId: string,
-  docId: string,
-  docName: string
-): Promise<void> {
-  try {
-    const redis = getRedis();
-    // Publish to the global editor-events channel (Overleaf default when
-    // PUBLISH_ON_INDIVIDUAL_CHANNELS is not set). The real-time service
-    // routes messages to the correct project room via room_id.
-    const channel = "editor-events";
-    const message = JSON.stringify({
-      room_id: projectId,
-      message: "reciveNewDoc",
-      payload: [
-        parentFolderId,
-        { _id: docId, name: docName },
-        { _id: "file-sync-bridge" },
-        null,
-      ],
-    });
-    await redis.publish(channel, message);
-    console.log(`[import] Notified editor of new doc: ${docName} in project ${projectId}`);
-  } catch (err) {
-    console.warn("[import] Failed to notify editor of new doc:", err);
-  }
-}
+const WEB_API_URL = process.env.WEB_API_URL || "http://127.0.0.1:3000";
+const WEB_API_USER = process.env.WEB_API_USER || "sharelatex";
+const WEB_API_PASSWORD = process.env.WEB_API_PASSWORD || "";
 
 /** Tracks which files the exporter is currently writing — skip these in the watcher */
 const exportingPaths = new Set<string>();
@@ -142,140 +94,42 @@ async function pushDocUpdate(
   }
 }
 
-/** Text file extensions that should be created as docs in Overleaf's docstore */
-const TEXT_EXTENSIONS = new Set([
-  ".tex", ".bib", ".bbl", ".cls", ".sty", ".txt", ".md", ".csv",
-  ".tikz", ".pgf", ".bst", ".ist", ".def", ".cfg", ".ltx", ".dtx",
-  ".ins", ".lco", ".bbx", ".cbx", ".dbx",
-]);
-
 /**
- * Find or create the parent folder for a nested path in the MongoDB project tree.
+ * Create or update a file in Overleaf via the TPDS (Third Party Data Store) API.
  *
- * For a path like "chapters/intro.tex", ensures the "chapters" folder exists
- * in rootFolder[0].folders and returns the MongoDB path to the folder's docs array.
+ * Uses POST /project/:project_id/contents/:path which goes through Overleaf's
+ * full EditorController.upsertDocWithPath code path. This handles:
+ * - Creating parent folders automatically (mkdirp)
+ * - Adding the doc to docstore + MongoDB
+ * - Emitting reciveNewDoc via EditorRealTimeController → Redis → Socket.io
  *
- * @returns The MongoDB array path for $push and the folder's ObjectId
+ * Connected editors see the new file instantly without page reload.
  */
-async function ensureParentFolder(
-  db: Db,
-  projectId: string,
-  relativePath: string
-): Promise<{ arrayPath: string; folderId: ObjectId }> {
-  const parts = relativePath.split("/");
-  if (parts.length === 1) {
-    // File is in root folder
-    const project = await db.collection("projects").findOne(
-      { _id: new ObjectId(projectId) },
-      { projection: { "rootFolder.0._id": 1 } }
-    );
-    return {
-      arrayPath: "rootFolder.0.docs",
-      folderId: project!.rootFolder[0]._id,
-    };
-  }
-
-  // Navigate/create folder hierarchy
-  let currentPath = "rootFolder.0";
-  let currentFolderId: ObjectId | null = null;
-
-  // Get fresh project state
-  const project = await db.collection("projects").findOne(
-    { _id: new ObjectId(projectId) }
-  );
-  if (!project) throw new Error(`Project ${projectId} not found`);
-
-  let currentFolder = project.rootFolder[0] as FolderEntry;
-
-  // Walk each folder segment (all but the last part which is the filename)
-  for (let i = 0; i < parts.length - 1; i++) {
-    const folderName = parts[i];
-    const existingIdx = (currentFolder.folders ?? []).findIndex(
-      (f: FolderEntry) => f.name === folderName
-    );
-
-    if (existingIdx >= 0) {
-      currentPath = `${currentPath}.folders.${existingIdx}`;
-      currentFolder = currentFolder.folders[existingIdx];
-      currentFolderId = currentFolder._id as unknown as ObjectId;
-    } else {
-      // Create the folder
-      const newFolderId = new ObjectId();
-      const newFolder = {
-        _id: newFolderId,
-        name: folderName,
-        docs: [],
-        folders: [],
-        fileRefs: [],
-      };
-      await db.collection("projects").updateOne(
-        { _id: new ObjectId(projectId) },
-        { $push: { [`${currentPath}.folders`]: newFolder } as any }
-      );
-      // Update path for next iteration
-      const newIdx = (currentFolder.folders ?? []).length;
-      currentPath = `${currentPath}.folders.${newIdx}`;
-      currentFolder = newFolder as unknown as FolderEntry;
-      currentFolderId = newFolderId;
-    }
-  }
-
-  return {
-    arrayPath: `${currentPath}.docs`,
-    folderId: currentFolderId ?? project.rootFolder[0]._id,
-  };
-}
-
-/**
- * Create a new text document in Overleaf via direct MongoDB + docstore.
- *
- * 1. Generates a new ObjectId for the document
- * 2. Creates the doc content in docstore (port 3016) with initial lines
- * 3. Registers the doc in the MongoDB project's folder tree
- *
- * Connected editors will see the new file after refreshing the file tree.
- *
- * @param db - MongoDB database connection
- * @param projectId - The Overleaf project ID
- * @param relativePath - The file path relative to the project root
- * @param filePath - The absolute disk path of the file
- */
-async function createDocInOverleaf(
-  db: Db,
+async function upsertFileViaTPDS(
   projectId: string,
   relativePath: string,
   filePath: string
 ): Promise<void> {
-  const content = await fs.promises.readFile(filePath, "utf-8");
-  const lines = content.split("\n");
-  const docId = new ObjectId();
-  const fileName = path.basename(relativePath);
+  const content = await fs.promises.readFile(filePath);
+  const encodedPath = relativePath.split("/").map(encodeURIComponent).join("/");
+  const auth = Buffer.from(`${WEB_API_USER}:${WEB_API_PASSWORD}`).toString("base64");
+  const url = `${WEB_API_URL}/project/${projectId}/contents/${encodedPath}`;
 
-  // 1. Create doc content in docstore
-  const docstoreUrl = `${DOCSTORE_URL}/project/${projectId}/doc/${docId.toString()}`;
-  const res = await fetch(docstoreUrl, {
+  const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ lines, version: 0, ranges: {} }),
+    headers: {
+      Authorization: `Basic ${auth}`,
+      "X-Update-Source": "file-sync-bridge",
+    },
+    body: content,
   });
 
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     throw new Error(
-      `Failed to create doc in docstore for ${relativePath}: ${res.status} ${res.statusText} ${body}`
+      `TPDS upsert failed for ${relativePath}: ${res.status} ${res.statusText} ${body}`
     );
   }
-
-  // 2. Find/create parent folder and register doc in MongoDB
-  const { arrayPath, folderId } = await ensureParentFolder(db, projectId, relativePath);
-  await db.collection("projects").updateOne(
-    { _id: new ObjectId(projectId) },
-    { $push: { [arrayPath]: { _id: docId, name: fileName } } as any }
-  );
-
-  // 3. Notify connected Overleaf editors so the file tree updates without reload
-  const folderIdStr = folderId ? String(folderId) : projectId;
-  await notifyEditorNewDoc(projectId, folderIdStr, docId.toString(), fileName);
 }
 
 /**
@@ -395,15 +249,8 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
       const existing = findEntryByPath(rootFolder, relativePath);
       if (existing) return;
 
-      const ext = path.extname(relativePath).toLowerCase();
-      if (TEXT_EXTENSIONS.has(ext)) {
-        await createDocInOverleaf(db, projectId, relativePath, filePath);
-        console.log(`[import] Created doc: ${projectName}/${relativePath}`);
-      } else {
-        console.log(
-          `[import] Binary file added: ${projectName}/${relativePath} (skipping — use Overleaf UI for binary uploads)`
-        );
-      }
+      await upsertFileViaTPDS(projectId, relativePath, filePath);
+      console.log(`[import] Created file: ${projectName}/${relativePath}`);
     } catch (err) {
       console.error(
         `[import] Error creating ${projectName}/${relativePath}:`,
