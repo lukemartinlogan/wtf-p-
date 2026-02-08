@@ -25,6 +25,8 @@ services:
       OVERLEAF_MONGO_URL: mongodb://mongo/sharelatex
       OVERLEAF_REDIS_HOST: redis
       REDIS_HOST: redis
+      # Public URL for emails and sharing links (set in .env)
+      OVERLEAF_SITE_URL: ${OVERLEAF_SITE_URL:-http://localhost}
       ENABLED_LINKED_FILE_TYPES: "project_file,project_output_file"
       ENABLE_CONVERSIONS: "true"
       EMAIL_CONFIRMATION_DISABLED: "true"
