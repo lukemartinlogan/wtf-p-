@@ -25,10 +25,12 @@ COPY claudecodeui/ .
 ENV VITE_IS_PLATFORM=true
 RUN npm run build
 
-# Create writable directories for volumes
+# Create writable directories for volumes and fix ownership
 # /data/users/{userId}/ holds per-user HOME dirs (created at runtime by entrypoint + server)
-RUN mkdir -p /overleaf-projects /data/users && chown -R node:node /overleaf-projects /data
-RUN chown -R node:node /app
+# Only chown directories that need write access at runtime — skip the full /app tree
+RUN mkdir -p /overleaf-projects /data/users \
+    && chown -R node:node /overleaf-projects /data \
+    && chown node:node /app
 
 # Entrypoint: create user data dirs, drop to node user
 COPY dockerfiles/docker-entrypoint.sh /usr/local/bin/

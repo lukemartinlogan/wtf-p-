@@ -1,8 +1,10 @@
 /**
- * Watches MongoDB change streams on the `projects` collection for updates.
+ * Watches MongoDB change streams on the `projects` and `docs` collections.
  *
- * When a project is created or updated, triggers a re-export of the
- * affected project's files to disk.
+ * When a project structure changes (files added/renamed/deleted), triggers a
+ * re-export. When a doc's content changes, writes just that doc to disk.
+ *
+ * Both change streams auto-resume on error with exponential backoff.
  */
 
 import type { ChangeStream, Db, Document, ObjectId } from "mongodb";
@@ -20,12 +22,12 @@ import { execSync } from "node:child_process";
 /** Tracks active sync operations to prevent re-entrance */
 const activeSyncs = new Set<string>();
 
+/** Tracks last export timestamp per project to prevent rapid re-exports */
+const lastExportTime = new Map<string, number>();
+const MIN_EXPORT_INTERVAL_MS = 5000;
+
 /**
  * Perform a full export of a single project from MongoDB to disk.
- *
- * @param db - MongoDB database connection
- * @param projectId - The project ID to export
- * @param syncDir - Root sync directory
  */
 export async function syncProject(
   db: Db,
@@ -69,6 +71,14 @@ async function doExport(project: Document, syncDir: string): Promise<void> {
   const basePath = path.join(syncDir, projectName);
   const rootFolder = project.rootFolder as FolderEntry[];
   const { docs, files } = resolveProjectTree(rootFolder);
+
+  // Throttle: skip if we just exported this project recently
+  const now = Date.now();
+  const lastTime = lastExportTime.get(projectId);
+  if (lastTime && now - lastTime < MIN_EXPORT_INTERVAL_MS) {
+    return;
+  }
+  lastExportTime.set(projectId, now);
 
   console.log(
     `[sync] Exporting project "${project.name}" (${projectId}): ${docs.length} docs, ${files.length} files`
@@ -179,9 +189,6 @@ function sanitizeProjectName(name: string): string {
 
 /**
  * Perform initial sync of all projects to disk.
- *
- * @param db - MongoDB database connection
- * @param syncDir - Root sync directory
  */
 export async function initialSync(db: Db, syncDir: string): Promise<void> {
   console.log("[sync] Starting initial sync of all projects...");
@@ -208,38 +215,108 @@ export async function initialSync(db: Db, syncDir: string): Promise<void> {
 }
 
 /**
- * Start watching MongoDB change streams for project updates.
- *
- * @param db - MongoDB database connection
- * @param syncDir - Root sync directory
- * @returns The change stream instance
+ * Create a resilient change stream that auto-resumes on error.
+ * Uses exponential backoff with a cap of 30 seconds.
  */
-export function startChangeStream(
-  db: Db,
-  syncDir: string
-): ChangeStream {
-  // Watch for changes to projects (insert, update, replace)
-  const pipeline = [
-    {
-      $match: {
-        operationType: { $in: ["insert", "update", "replace"] },
-      },
+function createResilientStream(
+  label: string,
+  createFn: () => ChangeStream,
+  onChangeFn: (change: Document) => void,
+): { close: () => Promise<void> } {
+  let stream: ChangeStream | null = null;
+  let closed = false;
+  let retryDelay = 1000;
+  const MAX_RETRY_DELAY = 30000;
+
+  function start(): void {
+    if (closed) return;
+
+    try {
+      stream = createFn();
+    } catch (err) {
+      console.error(`[${label}] Failed to create change stream:`, err);
+      scheduleRetry();
+      return;
+    }
+
+    // Reset backoff on successful connection
+    retryDelay = 1000;
+
+    stream.on("change", (change: Document) => {
+      onChangeFn(change);
+    });
+
+    stream.on("error", (err) => {
+      console.error(`[${label}] Change stream error:`, err);
+      scheduleRetry();
+    });
+
+    stream.on("close", () => {
+      if (!closed) {
+        console.warn(`[${label}] Change stream closed unexpectedly, resuming...`);
+        scheduleRetry();
+      }
+    });
+  }
+
+  function scheduleRetry(): void {
+    if (closed) return;
+    console.log(`[${label}] Reconnecting in ${retryDelay}ms...`);
+    setTimeout(() => {
+      if (closed) return;
+      // Close the old stream if it exists
+      if (stream) {
+        stream.removeAllListeners();
+        stream.close().catch(() => {});
+        stream = null;
+      }
+      retryDelay = Math.min(retryDelay * 2, MAX_RETRY_DELAY);
+      start();
+    }, retryDelay);
+  }
+
+  start();
+  console.log(`[${label}] Listening for changes via MongoDB change stream`);
+
+  return {
+    async close(): Promise<void> {
+      closed = true;
+      if (stream) {
+        stream.removeAllListeners();
+        await stream.close().catch(() => {});
+        stream = null;
+      }
     },
-  ];
+  };
+}
 
-  const changeStream = db.collection("projects").watch(pipeline, {
-    fullDocument: "updateLookup",
-  });
-
-  // Debounce per project
-  const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/**
+ * Handle a change event on the `projects` collection.
+ *
+ * Only triggers a full re-export when the project structure (rootFolder)
+ * changes — ignores metadata-only updates like lastOpened timestamps.
+ */
+function handleProjectChange(
+  db: Db,
+  syncDir: string,
+  debounceTimers: Map<string, ReturnType<typeof setTimeout>>,
+): (change: Document) => void {
   const DEBOUNCE_MS = 300;
 
-  changeStream.on("change", (change: Document) => {
+  return (change: Document) => {
     const projectId = change.documentKey?._id?.toString();
     if (!projectId) return;
 
-    // Clear existing debounce
+    // Only re-export if rootFolder was actually updated
+    const updatedFields = change.updateDescription?.updatedFields;
+    if (updatedFields) {
+      const fieldNames = Object.keys(updatedFields);
+      const structuralChange = fieldNames.some(
+        (f) => f.startsWith("rootFolder") || f === "name"
+      );
+      if (!structuralChange) return;
+    }
+
     const existing = debounceTimers.get(projectId);
     if (existing) clearTimeout(existing);
 
@@ -259,33 +336,22 @@ export function startChangeStream(
         }
       }, DEBOUNCE_MS)
     );
-  });
+  };
+}
 
-  changeStream.on("error", (err) => {
-    console.error("[watch] Change stream error:", err);
-  });
-
-  console.log("[watch] Listening for project changes via MongoDB change stream");
-
-  // Also watch the `docs` collection for content changes.
-  // Document-updater flushes edited doc content here. This is how we detect
-  // in-editor text edits (the `projects` collection only changes on structural edits).
-  const docsPipeline = [
-    {
-      $match: {
-        operationType: { $in: ["update", "replace"] },
-      },
-    },
-  ];
-
-  const docsChangeStream = db.collection("docs").watch(docsPipeline, {
-    fullDocument: "updateLookup",
-  });
-
-  const docsDebounce = new Map<string, ReturnType<typeof setTimeout>>();
+/**
+ * Handle a change event on the `docs` collection.
+ *
+ * Writes the changed doc content to disk (single file, not full project).
+ */
+function handleDocChange(
+  db: Db,
+  syncDir: string,
+  docsDebounce: Map<string, ReturnType<typeof setTimeout>>,
+): (change: Document) => void {
   const DOCS_DEBOUNCE_MS = 300;
 
-  docsChangeStream.on("change", (change: Document) => {
+  return (change: Document) => {
     const docId = change.documentKey?._id?.toString();
     if (!docId) return;
 
@@ -329,13 +395,49 @@ export function startChangeStream(
         }
       }, DOCS_DEBOUNCE_MS)
     );
-  });
-
-  docsChangeStream.on("error", (err) => {
-    console.error("[watch:doc] Docs change stream error:", err);
-  });
-
-  console.log("[watch] Listening for doc content changes via MongoDB change stream");
-
-  return changeStream;
+  };
 }
+
+/**
+ * Start watching MongoDB change streams for project and doc updates.
+ * Both streams auto-resume on error with exponential backoff.
+ *
+ * @returns A handle with a close() method to shut down both streams.
+ */
+export function startChangeStreams(
+  db: Db,
+  syncDir: string
+): { close: () => Promise<void> } {
+  const projectDebounce = new Map<string, ReturnType<typeof setTimeout>>();
+  const docsDebounce = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const projectStream = createResilientStream(
+    "watch",
+    () =>
+      db.collection("projects").watch(
+        [{ $match: { operationType: { $in: ["insert", "update", "replace"] } } }],
+        { fullDocument: "updateLookup" }
+      ),
+    handleProjectChange(db, syncDir, projectDebounce),
+  );
+
+  const docsStream = createResilientStream(
+    "watch:doc",
+    () =>
+      db.collection("docs").watch(
+        [{ $match: { operationType: { $in: ["update", "replace"] } } }],
+        { fullDocument: "updateLookup" }
+      ),
+    handleDocChange(db, syncDir, docsDebounce),
+  );
+
+  return {
+    async close(): Promise<void> {
+      await projectStream.close();
+      await docsStream.close();
+    },
+  };
+}
+
+// Keep backward-compat export name for index.ts (will update index.ts too)
+export const startChangeStream = startChangeStreams;

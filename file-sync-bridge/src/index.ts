@@ -8,7 +8,7 @@
  */
 
 import { MongoClient } from "mongodb";
-import { initialSync, startChangeStream } from "./mongo-watcher.js";
+import { initialSync, startChangeStreams } from "./mongo-watcher.js";
 import { startFileWatcher } from "./file-importer.js";
 
 const MONGO_URL =
@@ -47,8 +47,8 @@ async function main(): Promise<void> {
     // Continue anyway — change stream will catch updates
   }
 
-  // 2. Start MongoDB change stream watcher (Overleaf → disk)
-  const changeStream = startChangeStream(db, SYNC_DIR);
+  // 2. Start MongoDB change stream watchers (Overleaf → disk) with auto-resume
+  const changeStreams = startChangeStreams(db, SYNC_DIR);
 
   // 3. Start file watcher (disk → Overleaf)
   const fileWatcher = startFileWatcher(SYNC_DIR, db);
@@ -60,7 +60,7 @@ async function main(): Promise<void> {
     console.log(`[bridge] Received ${signal}, shutting down...`);
 
     try {
-      await changeStream.close();
+      await changeStreams.close();
     } catch (_) {
       // ignore
     }
