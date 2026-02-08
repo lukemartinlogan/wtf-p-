@@ -3,3 +3,4 @@ data/
 *.pyc
 __pycache__
 node_modules/
+file-sync-bridge/dist/
