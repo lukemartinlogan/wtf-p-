@@ -1,18 +1,18 @@
 /**
  * Watches the disk for file changes and pushes updates back to Overleaf.
  *
- * Uses chokidar to watch the sync directory. On file change, pushes the
- * update via Overleaf's internal web API on port 4000.
+ * Uses chokidar to watch the sync directory. On file change/add, pushes the
+ * update via Overleaf's doc-updater (OT pipeline) for live editor refresh.
+ * New files are created via the TPDS private API.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import chokidar, { type FSWatcher } from "chokidar";
-import type { Db, ObjectId } from "mongodb";
+import type { Db } from "mongodb";
 import { findEntryByPath, type FolderEntry } from "./path-resolver.js";
 import { fetchDocContent } from "./file-exporter.js";
 
-const DOCSTORE_URL = process.env.DOCSTORE_URL || "http://sharelatex:3016";
 const DOC_UPDATER_URL = process.env.DOC_UPDATER_URL || "http://127.0.0.1:3003";
 const WEB_API_URL = process.env.WEB_API_URL || "http://sharelatex:4000";
 const WEB_API_USER = process.env.WEB_API_USER || "sharelatex";
@@ -36,11 +36,6 @@ export function markExporting(filePath: string): void {
 /** Unmark a path after export write completes */
 export function unmarkExporting(filePath: string): void {
   exportingPaths.delete(filePath);
-}
-
-interface ProjectMapping {
-  projectId: string;
-  projectName: string;
 }
 
 /**
@@ -67,12 +62,12 @@ function resolveFilePath(
 }
 
 /**
- * Push a document update to Overleaf via the docstore API (port 3016).
+ * Push a document update via doc-updater's setDoc endpoint (port 3003).
  *
- * Fetches the current doc version first, then POSTs the updated content
- * with an incremented version number. This bypasses the web API (which
- * requires session auth) and talks directly to the internal docstore
- * service using basic auth.
+ * This goes through Overleaf's full OT pipeline: doc-updater diffs the old
+ * and new content, generates ShareJS ops, publishes them to the
+ * `applied-ops` Redis channel, and the real-time service broadcasts them
+ * to all connected editors. Changes appear live without page reload.
  *
  * @param projectId - The Overleaf project ID
  * @param docId - The document ID
@@ -83,94 +78,65 @@ async function pushDocUpdate(
   docId: string,
   content: string
 ): Promise<void> {
-  // First, get current doc to obtain version and ranges
-  const getUrl = `${DOCSTORE_URL}/project/${projectId}/doc/${docId}`;
-  const getRes = await fetch(getUrl, {
-    headers: { Authorization: basicAuthHeader() },
-  });
-
-  if (!getRes.ok) {
-    throw new Error(
-      `Failed to get doc ${docId} for version: ${getRes.status} ${getRes.statusText}`
-    );
-  }
-
-  const currentDoc = await getRes.json() as {
-    version?: number;
-    ranges?: Record<string, unknown>;
-  };
-  const newVersion = (currentDoc.version || 0) + 1;
   const lines = content.split("\n");
+  const url = `${DOC_UPDATER_URL}/project/${projectId}/doc/${docId}`;
 
-  // Update doc via docstore
-  const res = await fetch(getUrl, {
+  const res = await fetch(url, {
     method: "POST",
-    headers: {
-      Authorization: basicAuthHeader(),
-      "Content-Type": "application/json",
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       lines,
-      version: newVersion,
-      ranges: currentDoc.ranges || {},
+      source: "file-sync-bridge",
+      user_id: "anonymous-file-sync",
+      undoing: false,
     }),
   });
 
   if (!res.ok) {
+    const body = await res.text().catch(() => "");
     throw new Error(
-      `Failed to push doc update for ${docId}: ${res.status} ${res.statusText}`
+      `Failed to push doc update via doc-updater for ${docId}: ${res.status} ${res.statusText} ${body}`
     );
-  }
-
-  // Flush document-updater then evict its Redis cache so Overleaf
-  // picks up the new content on next load without a server restart.
-  try {
-    await fetch(`${DOC_UPDATER_URL}/project/${projectId}/flush`, {
-      method: "POST",
-      headers: { Authorization: basicAuthHeader() },
-    });
-    await fetch(`${DOC_UPDATER_URL}/project/${projectId}`, {
-      method: "DELETE",
-      headers: { Authorization: basicAuthHeader() },
-    });
-  } catch (err) {
-    // Non-fatal — doc is saved in docstore, just won't show until manual reload
-    console.warn(`[import] Failed to flush document-updater cache:`, err);
   }
 }
 
 /**
- * Upload a binary file to Overleaf via the web API.
+ * Create a new file in Overleaf via the TPDS (Third-Party Data Store) API.
+ *
+ * The TPDS endpoint accepts basic auth and handles both file creation and
+ * updates. It creates parent folders as needed via EditorController.mkdirp()
+ * and broadcasts real-time events to connected editors.
  *
  * @param projectId - The Overleaf project ID
- * @param fileId - The file reference ID
+ * @param relativePath - The file path relative to the project root
  * @param filePath - The absolute disk path of the file
  */
-async function pushFileUpdate(
+async function createFileInOverleaf(
   projectId: string,
-  parentFolderId: string,
-  fileName: string,
+  relativePath: string,
   filePath: string
 ): Promise<void> {
   const fileContent = await fs.promises.readFile(filePath);
-  const blob = new Blob([fileContent]);
+  const encodedPath = relativePath
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/");
 
-  const formData = new FormData();
-  formData.append("qqfile", blob, fileName);
-
-  const url = `${WEB_API_URL}/project/${projectId}/upload?folder_id=${parentFolderId}`;
+  const url = `${WEB_API_URL}/project/${projectId}/contents/${encodedPath}`;
 
   const res = await fetch(url, {
     method: "POST",
     headers: {
       Authorization: basicAuthHeader(),
+      "Content-Type": "application/octet-stream",
     },
-    body: formData,
+    body: fileContent,
   });
 
   if (!res.ok) {
+    const body = await res.text().catch(() => "");
     throw new Error(
-      `Failed to upload file ${fileName}: ${res.status} ${res.statusText}`
+      `Failed to create file ${relativePath} in Overleaf: ${res.status} ${res.statusText} ${body}`
     );
   }
 }
@@ -234,9 +200,7 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
       const entry = findEntryByPath(rootFolder, relativePath);
 
       if (!entry) {
-        console.warn(
-          `[import] No matching entry in project "${projectName}" for path: ${relativePath}`
-        );
+        // File doesn't exist in Overleaf yet — this is handled by handleAdd
         return;
       }
 
@@ -254,7 +218,6 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
         await pushDocUpdate(projectId, entry.id, content);
         console.log(`[import] Updated doc: ${projectName}/${relativePath}`);
       } else {
-        // For file refs, we need the parent folder ID for upload
         console.log(
           `[import] Binary file change detected: ${projectName}/${relativePath} (skipping — use Overleaf UI for binary uploads)`
         );
@@ -267,21 +230,68 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
     }
   }
 
-  watcher.on("change", (filePath: string) => {
-    // Clear existing debounce timer
+  async function handleAdd(filePath: string): Promise<void> {
+    // Skip files being written by the exporter
+    if (exportingPaths.has(filePath)) return;
+
+    const resolved = resolveFilePath(syncDir, filePath);
+    if (!resolved) return;
+
+    const { projectName, relativePath } = resolved;
+
+    try {
+      const project = await db.collection("projects").findOne({
+        name: projectName,
+      });
+
+      if (!project) {
+        console.warn(
+          `[import] No project found with name "${projectName}" for new file ${relativePath}`
+        );
+        return;
+      }
+
+      const projectId = project._id.toString();
+      const rootFolder = project.rootFolder as FolderEntry[];
+
+      // Skip if file already exists in Overleaf (initial sync can trigger add events)
+      const existing = findEntryByPath(rootFolder, relativePath);
+      if (existing) return;
+
+      await createFileInOverleaf(projectId, relativePath, filePath);
+      console.log(`[import] Created file: ${projectName}/${relativePath}`);
+    } catch (err) {
+      console.error(
+        `[import] Error creating ${projectName}/${relativePath}:`,
+        err
+      );
+    }
+  }
+
+  function debouncedHandler(
+    filePath: string,
+    handler: (p: string) => Promise<void>
+  ): void {
     const existing = debounceTimers.get(filePath);
     if (existing) clearTimeout(existing);
 
-    // Set new debounce timer
     debounceTimers.set(
       filePath,
       setTimeout(() => {
         debounceTimers.delete(filePath);
-        handleChange(filePath).catch((err) =>
+        handler(filePath).catch((err) =>
           console.error(`[import] Unhandled error for ${filePath}:`, err)
         );
       }, DEBOUNCE_MS)
     );
+  }
+
+  watcher.on("change", (filePath: string) => {
+    debouncedHandler(filePath, handleChange);
+  });
+
+  watcher.on("add", (filePath: string) => {
+    debouncedHandler(filePath, handleAdd);
   });
 
   watcher.on("error", (err) => {
