@@ -10,11 +10,56 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import chokidar, { type FSWatcher } from "chokidar";
 import { ObjectId, type Db } from "mongodb";
+import { Redis } from "ioredis";
 import { findEntryByPath, type FolderEntry } from "./path-resolver.js";
 import { fetchDocContent } from "./file-exporter.js";
 
 const DOC_UPDATER_URL = process.env.DOC_UPDATER_URL || "http://127.0.0.1:3003";
 const DOCSTORE_URL = process.env.DOCSTORE_URL || "http://127.0.0.1:3016";
+const REDIS_HOST = process.env.REDIS_HOST || "redis";
+const REDIS_PORT = parseInt(process.env.REDIS_PORT || "6379", 10);
+
+/** Lazy-initialized Redis client for publishing editor notifications */
+let redisClient: Redis | null = null;
+
+function getRedis(): Redis {
+  if (!redisClient) {
+    redisClient = new Redis({ host: REDIS_HOST, port: REDIS_PORT, lazyConnect: true });
+    redisClient.on("error", (err: Error) => console.warn("[import] Redis error:", err.message));
+  }
+  return redisClient;
+}
+
+/**
+ * Notify Overleaf editors that a new doc was added to the project.
+ *
+ * Publishes to the `editor-events:{projectId}` Redis channel using the same
+ * message format as Overleaf's EditorRealTimeController.emitToRoom().
+ * Connected editors pick this up via Socket.io and refresh their file tree.
+ */
+async function notifyEditorNewDoc(
+  projectId: string,
+  parentFolderId: string,
+  docId: string,
+  docName: string
+): Promise<void> {
+  try {
+    const redis = getRedis();
+    const channel = `editor-events:${projectId}`;
+    const message = JSON.stringify({
+      message: "reciveNewDoc",
+      payload: [
+        parentFolderId,
+        { _id: docId, name: docName },
+        { _id: "file-sync-bridge" },
+        null,
+      ],
+    });
+    await redis.publish(channel, message);
+  } catch (err) {
+    console.warn("[import] Failed to notify editor of new doc:", err);
+  }
+}
 
 /** Tracks which files the exporter is currently writing — skip these in the watcher */
 const exportingPaths = new Set<string>();
@@ -216,11 +261,14 @@ async function createDocInOverleaf(
   }
 
   // 2. Find/create parent folder and register doc in MongoDB
-  const { arrayPath } = await ensureParentFolder(db, projectId, relativePath);
+  const { arrayPath, folderId } = await ensureParentFolder(db, projectId, relativePath);
   await db.collection("projects").updateOne(
     { _id: new ObjectId(projectId) },
     { $push: { [arrayPath]: { _id: docId, name: fileName } } as any }
   );
+
+  // 3. Notify connected Overleaf editors so the file tree updates without reload
+  await notifyEditorNewDoc(projectId, folderId.toString(), docId.toString(), fileName);
 }
 
 /**

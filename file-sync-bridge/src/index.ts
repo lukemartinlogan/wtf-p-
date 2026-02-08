@@ -7,13 +7,15 @@
  * 3. Chokidar file watcher for disk → Overleaf updates
  */
 
-import { MongoClient } from "mongodb";
+import { MongoClient, type Db } from "mongodb";
 import { initialSync, startChangeStreams } from "./mongo-watcher.js";
 import { startFileWatcher } from "./file-importer.js";
 
 const MONGO_URL =
   process.env.MONGO_URL || "mongodb://mongo/sharelatex";
 const SYNC_DIR = process.env.SYNC_DIR || "/overleaf-projects";
+const DOC_UPDATER_URL = process.env.DOC_UPDATER_URL || "http://localhost:3003";
+const FLUSH_INTERVAL_MS = parseInt(process.env.FLUSH_INTERVAL_MS || "10000", 10);
 
 async function main(): Promise<void> {
   console.log("[bridge] File Sync Bridge starting...");
@@ -53,11 +55,18 @@ async function main(): Promise<void> {
   // 3. Start file watcher (disk → Overleaf)
   const fileWatcher = startFileWatcher(SYNC_DIR, db);
 
+  // 4. Start periodic doc-updater flush (forces Overleaf to write in-memory
+  //    edits to MongoDB, which triggers our change stream → disk export).
+  //    Without this, edits only reach MongoDB after ~5 min idle timeout.
+  const flushTimer = startPeriodicFlush(db);
+
   console.log("[bridge] File Sync Bridge running");
 
   // Graceful shutdown
   async function shutdown(signal: string): Promise<void> {
     console.log(`[bridge] Received ${signal}, shutting down...`);
+
+    clearInterval(flushTimer);
 
     try {
       await changeStreams.close();
@@ -82,6 +91,43 @@ async function main(): Promise<void> {
 
   process.on("SIGTERM", () => shutdown("SIGTERM"));
   process.on("SIGINT", () => shutdown("SIGINT"));
+}
+
+/**
+ * Periodically flush all projects via doc-updater API.
+ *
+ * Overleaf's doc-updater keeps live edits in Redis and only writes them
+ * to MongoDB after ~5 minutes of idle time. This flush forces the write
+ * so our MongoDB change stream fires promptly.
+ */
+function startPeriodicFlush(db: Db): NodeJS.Timeout {
+  console.log(`[flush] Periodic doc-updater flush every ${FLUSH_INTERVAL_MS}ms`);
+
+  return setInterval(async () => {
+    try {
+      const projects = await db
+        .collection("projects")
+        .find({}, { projection: { _id: 1 } })
+        .toArray();
+
+      for (const project of projects) {
+        const projectId = project._id.toString();
+        try {
+          const res = await fetch(
+            `${DOC_UPDATER_URL}/project/${projectId}/flush`,
+            { method: "POST" }
+          );
+          if (!res.ok && res.status !== 404) {
+            console.warn(`[flush] Failed to flush project ${projectId}: ${res.status}`);
+          }
+        } catch {
+          // doc-updater may not be ready yet, ignore
+        }
+      }
+    } catch (err) {
+      console.warn("[flush] Error during periodic flush:", err);
+    }
+  }, FLUSH_INTERVAL_MS);
 }
 
 main().catch((err) => {
