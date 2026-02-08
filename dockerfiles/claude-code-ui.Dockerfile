@@ -5,8 +5,11 @@ RUN apt-get update && apt-get install -y \
     python3 make g++ git gosu curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Claude Code CLI via native installer and symlink to system PATH
+# Install Claude Code CLI via native installer
+# Make /root world-executable so node user can follow the symlink chain
+# (native installer puts binary at /root/.local/share/claude/versions/<ver>)
 RUN curl -fsSL https://claude.ai/install.sh | bash \
+    && chmod a+x /root /root/.local /root/.local/bin /root/.local/share /root/.local/share/claude /root/.local/share/claude/versions \
     && ln -s /root/.local/bin/claude /usr/local/bin/claude
 
 WORKDIR /app
