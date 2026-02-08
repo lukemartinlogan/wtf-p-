@@ -2,11 +2,11 @@ FROM node:20-bookworm
 
 # Native compilation dependencies for node-pty, better-sqlite3, bcrypt
 RUN apt-get update && apt-get install -y \
-    python3 make g++ git gosu \
+    python3 make g++ git gosu curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Claude Code CLI for shell/agent features
-RUN npm install -g @anthropic-ai/claude-code
+# Install Claude Code CLI via native installer (supports auto-updates)
+RUN curl -fsSL https://claude.ai/install.sh | bash
 
 WORKDIR /app
 
@@ -17,7 +17,8 @@ RUN npm ci
 # Copy application source from fork (includes native skip-permissions support)
 COPY claudecodeui/ .
 
-# Build frontend
+# Build frontend with platform mode (bypasses Claude Code UI's own auth)
+ENV VITE_IS_PLATFORM=true
 RUN npm run build
 
 # Create writable directories for volumes
