@@ -33,9 +33,10 @@ function getRedis(): Redis {
 /**
  * Notify Overleaf editors that a new doc was added to the project.
  *
- * Publishes to the `editor-events:{projectId}` Redis channel using the same
- * message format as Overleaf's EditorRealTimeController.emitToRoom().
- * Connected editors pick this up via Socket.io and refresh their file tree.
+ * Publishes to the `editor-events` Redis channel using the same message
+ * format as Overleaf's EditorRealTimeController.emitToRoom().
+ * The real-time service subscribes to this channel and broadcasts to
+ * all Socket.io clients in the project room.
  */
 async function notifyEditorNewDoc(
   projectId: string,
@@ -45,8 +46,12 @@ async function notifyEditorNewDoc(
 ): Promise<void> {
   try {
     const redis = getRedis();
-    const channel = `editor-events:${projectId}`;
+    // Publish to the global editor-events channel (Overleaf default when
+    // PUBLISH_ON_INDIVIDUAL_CHANNELS is not set). The real-time service
+    // routes messages to the correct project room via room_id.
+    const channel = "editor-events";
     const message = JSON.stringify({
+      room_id: projectId,
       message: "reciveNewDoc",
       payload: [
         parentFolderId,
@@ -56,6 +61,7 @@ async function notifyEditorNewDoc(
       ],
     });
     await redis.publish(channel, message);
+    console.log(`[import] Notified editor of new doc: ${docName} in project ${projectId}`);
   } catch (err) {
     console.warn("[import] Failed to notify editor of new doc:", err);
   }
@@ -268,7 +274,8 @@ async function createDocInOverleaf(
   );
 
   // 3. Notify connected Overleaf editors so the file tree updates without reload
-  await notifyEditorNewDoc(projectId, folderId.toString(), docId.toString(), fileName);
+  const folderIdStr = folderId ? String(folderId) : projectId;
+  await notifyEditorNewDoc(projectId, folderIdStr, docId.toString(), fileName);
 }
 
 /**
