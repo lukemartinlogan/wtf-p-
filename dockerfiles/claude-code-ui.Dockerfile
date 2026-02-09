@@ -9,8 +9,7 @@ RUN apt-get update && apt-get install -y \
 # Make /root world-executable so node user can follow the symlink chain
 # (native installer puts binary at /root/.local/share/claude/versions/<ver>)
 RUN curl -fsSL https://claude.ai/install.sh | bash \
-    && chmod a+x /root /root/.local /root/.local/bin /root/.local/share /root/.local/share/claude /root/.local/share/claude/versions \
-    && ln -s /root/.local/bin/claude /usr/local/bin/claude
+    && chmod a+x /root /root/.local /root/.local/bin /root/.local/share /root/.local/share/claude /root/.local/share/claude/versions
 
 WORKDIR /app
 
