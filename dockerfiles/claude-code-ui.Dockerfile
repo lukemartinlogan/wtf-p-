@@ -11,6 +11,9 @@ RUN apt-get update && apt-get install -y \
 RUN curl -fsSL https://claude.ai/install.sh | bash \
     && chmod a+x /root /root/.local /root/.local/bin /root/.local/share /root/.local/share/claude /root/.local/share/claude/versions
 
+# Install wtf-p globally for AI-powered academic writing in Overleaf
+RUN npm install -g wtf-p
+
 WORKDIR /app
 
 # Install dependencies first (Docker layer caching)
@@ -22,8 +25,10 @@ COPY claudecodeui/ .
 
 # Build frontend with platform mode (bypasses Claude Code UI's own auth)
 # VITE_BASE_PATH sets the base URL for all assets/API/WS paths (reverse proxy prefix)
+# VITE_WORKSPACES_ROOT sets the default workspace directory for platform mode
 ENV VITE_IS_PLATFORM=true
 ENV VITE_BASE_PATH=/claude-ui/
+ENV VITE_WORKSPACES_ROOT=/overleaf-projects
 RUN npm run build
 
 # Create writable directories for volumes and fix ownership
