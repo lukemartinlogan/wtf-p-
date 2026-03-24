@@ -2,7 +2,10 @@ services:
   # ── Overleaf (stock Community Edition image) ──────────────────────────
   sharelatex:
     restart: always
-    image: sharelatex/sharelatex
+    build:
+      context: .
+      dockerfile: dockerfiles/sharelatex.Dockerfile
+    image: sharelatex/sharelatex:custom
     container_name: sharelatex
     depends_on:
       mongo:
