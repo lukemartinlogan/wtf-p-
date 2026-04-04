@@ -43,6 +43,12 @@ services:
       # Internal API auth shared with file-sync-bridge
       WEB_API_USER: sharelatex
       WEB_API_PASSWORD: ${WEB_API_PASSWORD:-changeme}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
 
   mongo:
     restart: always
@@ -116,7 +122,7 @@ services:
       mongo:
         condition: service_healthy
       sharelatex:
-        condition: service_started
+        condition: service_healthy
 
 volumes:
   overleaf-projects:
