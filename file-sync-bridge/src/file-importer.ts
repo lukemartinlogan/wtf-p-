@@ -10,7 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import chokidar, { type FSWatcher } from "chokidar";
-import type { Db } from "mongodb";
+import type { Db, ObjectId } from "mongodb";
 import { findEntryByPath, type FolderEntry } from "./path-resolver.js";
 import { fetchDocContent } from "./file-exporter.js";
 
@@ -37,12 +37,12 @@ export function unmarkExporting(filePath: string): void {
  *
  * @param syncDir - The root sync directory (e.g. /overleaf-projects)
  * @param filePath - The absolute path of the changed file
- * @returns Project name and relative path, or null if outside sync dir
+ * @returns Project directory and relative path, or null if outside sync dir
  */
 function resolveFilePath(
   syncDir: string,
   filePath: string
-): { projectName: string; relativePath: string } | null {
+): { projectDir: string; relativePath: string } | null {
   const rel = path.relative(syncDir, filePath);
   if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
 
@@ -50,9 +50,83 @@ function resolveFilePath(
   if (parts.length < 2) return null;
 
   return {
-    projectName: parts[0],
+    projectDir: parts[0],
     relativePath: parts.slice(1).join("/"),
   };
+}
+
+/**
+ * Read the .overleaf-id file from a project directory to get the project ID.
+ *
+ * @param syncDir - The root sync directory
+ * @param projectDir - The project directory name
+ * @returns The project ID string, or null if file doesn't exist
+ */
+async function readProjectId(
+  syncDir: string,
+  projectDir: string
+): Promise<string | null> {
+  const idFilePath = path.join(syncDir, projectDir, ".overleaf-id");
+
+  try {
+    const projectId = await fs.promises.readFile(idFilePath, "utf-8");
+    return projectId.trim();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Look up an Overleaf project by directory. Tries .overleaf-id first,
+ * falls back to name matching for backwards compatibility.
+ *
+ * @param db - MongoDB database
+ * @param syncDir - The root sync directory
+ * @param projectDir - The project directory name
+ * @returns The project document from MongoDB, or null if not found
+ */
+async function findProject(
+  db: Db,
+  syncDir: string,
+  projectDir: string
+): Promise<any | null> {
+  // First, try to read .overleaf-id file
+  const projectId = await readProjectId(syncDir, projectDir);
+
+  if (projectId) {
+    try {
+      const { ObjectId } = await import("mongodb");
+      const project = await db.collection("projects").findOne({
+        _id: new ObjectId(projectId),
+      });
+
+      if (project) {
+        return project;
+      }
+
+      console.warn(
+        `[import] .overleaf-id file exists for "${projectDir}" but project ${projectId} not found in database`
+      );
+    } catch (err) {
+      console.error(
+        `[import] Error looking up project by ID from .overleaf-id:`,
+        err
+      );
+    }
+  }
+
+  // Fallback: look up by directory name (for backwards compatibility)
+  const project = await db.collection("projects").findOne({
+    name: projectDir,
+  });
+
+  if (!project) {
+    console.warn(
+      `[import] No project found for directory "${projectDir}" (neither .overleaf-id nor name match)`
+    );
+  }
+
+  return project;
 }
 
 /**
@@ -156,7 +230,7 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
       /\.synctex\.gz$/,
       /\.fls$/,
       /\.fdb_latexmk$/,
-      /\.overleaf-id$/, // Overleaf project ID metadata
+      /\.overleaf-id$/, // Overleaf project ID metadata (don't trigger on .overleaf-id changes)
     ],
     awaitWriteFinish: {
       stabilityThreshold: 300,
@@ -171,22 +245,15 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
     const resolved = resolveFilePath(syncDir, filePath);
     if (!resolved) return;
 
-    const { projectName, relativePath } = resolved;
+    const { projectDir, relativePath } = resolved;
 
     try {
-      // Look up the project by name
-      const project = await db.collection("projects").findOne({
-        name: projectName,
-      });
-
-      if (!project) {
-        console.warn(
-          `[import] No project found with name "${projectName}" for ${relativePath}`
-        );
-        return;
-      }
+      // Look up the project using .overleaf-id or fallback to name
+      const project = await findProject(db, syncDir, projectDir);
+      if (!project) return;
 
       const projectId = project._id.toString();
+      const projectName = project.name;
       const rootFolder = project.rootFolder as FolderEntry[];
       const entry = findEntryByPath(rootFolder, relativePath);
 
@@ -215,7 +282,7 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
       }
     } catch (err) {
       console.error(
-        `[import] Error processing ${projectName}/${relativePath}:`,
+        `[import] Error processing ${projectDir}/${relativePath}:`,
         err
       );
     }
@@ -228,21 +295,15 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
     const resolved = resolveFilePath(syncDir, filePath);
     if (!resolved) return;
 
-    const { projectName, relativePath } = resolved;
+    const { projectDir, relativePath } = resolved;
 
     try {
-      const project = await db.collection("projects").findOne({
-        name: projectName,
-      });
-
-      if (!project) {
-        console.warn(
-          `[import] No project found with name "${projectName}" for new file ${relativePath}`
-        );
-        return;
-      }
+      // Look up the project using .overleaf-id or fallback to name
+      const project = await findProject(db, syncDir, projectDir);
+      if (!project) return;
 
       const projectId = project._id.toString();
+      const projectName = project.name;
       const rootFolder = project.rootFolder as FolderEntry[];
 
       // Skip if file already exists in Overleaf (initial sync can trigger add events)
@@ -253,7 +314,7 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
       console.log(`[import] Created file: ${projectName}/${relativePath}`);
     } catch (err) {
       console.error(
-        `[import] Error creating ${projectName}/${relativePath}:`,
+        `[import] Error creating ${projectDir}/${relativePath}:`,
         err
       );
     }
