@@ -276,9 +276,9 @@ export function startFileWatcher(syncDir: string, db: Db): FSWatcher {
         await pushDocUpdate(projectId, entry.id, content);
         console.log(`[import] Updated doc: ${projectName}/${relativePath}`);
       } else {
-        console.log(
-          `[import] Binary file change detected: ${projectName}/${relativePath} (skipping — use Overleaf UI for binary uploads)`
-        );
+        // Binary file (PNG, PDF, etc.) - re-upload via TPDS to update
+        await upsertFileViaTPDS(projectId, relativePath, filePath);
+        console.log(`[import] Updated binary file: ${projectName}/${relativePath}`);
       }
     } catch (err) {
       console.error(
