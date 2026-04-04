@@ -3,8 +3,8 @@ FROM sharelatex/sharelatex:latest
 # Install cursor-agent globally via npm
 RUN npm install -g cursor-agent
 
-# Install Inkscape for SVG support in LaTeX
-RUN apt-get update && apt-get install -y inkscape && rm -rf /var/lib/apt/lists/*
+# Install Inkscape for SVG support in LaTeX, plus Python 3 and pip
+RUN apt-get update && apt-get install -y inkscape python3 python3-pip && rm -rf /var/lib/apt/lists/*
 
 # Enable shell-escape for LaTeX to allow external command execution (needed for svg package with Inkscape)
 RUN sed -i "s/'-interaction=batchmode',/'-interaction=batchmode',\\n    '-shell-escape',/" /overleaf/services/clsi/app/js/LatexRunner.js

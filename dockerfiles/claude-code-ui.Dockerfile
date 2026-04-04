@@ -1,8 +1,9 @@
 FROM node:20-bookworm
 
 # Native compilation dependencies for node-pty, better-sqlite3, bcrypt
+# Also install Python 3 and pip for general scripting and AI tools
 RUN apt-get update && apt-get install -y \
-    python3 make g++ git gosu curl \
+    python3 python3-pip make g++ git gosu curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Claude Code CLI via native installer
